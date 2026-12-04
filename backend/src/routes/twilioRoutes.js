@@ -1,0 +1,94 @@
+import { Router } from 'express';
+import { createHmac, timingSafeEqual } from 'crypto';
+import { config } from '../config/env.js';
+import { getTwilioStatus, getPublicUrl, twimlSayAndListen, twimlSayAndHangup, getAudio } from '../services/twilioService.js';
+import { processCustomerMessage, generateOpeningGreeting } from '../services/conversationService.js';
+import { getSession, getHistory, appendMessage, getSessionContext, updateSessionMetadata, getSessionMetadata } from '../services/memoryService.js';
+import { updateCallLog } from '../config/database.js';
+import { placePhoneCall, finalizePhoneCall, endPhoneCall, TERMINAL } from '../services/phoneCallService.js';
+import { updateContact, addDoNotCall } from '../services/contactService.js';
+import { logger } from '../utils/logger.js';
+
+const router = Router();
+const xml = (res, text) => res.type('text/xml').send(text);
+function verifyTwilio(req, res, next) {
+  const signature = req.get('X-Twilio-Signature') || '';
+  const url = `${getPublicUrl()}${req.originalUrl}`;
+  const data = url + Object.keys(req.body).sort().map(k => k + req.body[k]).join('');
+  const expected = createHmac('sha1', config.twilio.authToken).update(data).digest('base64');
+  const a = Buffer.from(signature), b = Buffer.from(expected);
+  if (!config.twilio.configured || a.length !== b.length || !timingSafeEqual(a,b)) return res.status(403).json({ error: 'Invalid Twilio signature' });
+  next();
+}
+router.get('/status', (req,res) => res.json(getTwilioStatus()));
+router.post('/call', async (req,res,next) => { try { res.json(await placePhoneCall(req.body)); } catch (err) { next(err); } });
+router.post('/hangup', async (req,res,next) => { try { await endPhoneCall(req.body.sessionId); res.json({ ok: true }); } catch (err) { next(err); } });
+router.get('/session/:id', (req,res) => {
+  const s = getSession(req.params.id);
+  if (!s) return res.status(404).json({ error: 'Session not found' });
+  res.json({ sessionId: req.params.id, ...s });
+});
+router.post('/voice', verifyTwilio, async (req,res,next) => {
+  const id = req.query.sid;
+  try {
+    if (!getSession(id)) return xml(res, await twimlSayAndHangup('This call has expired. Goodbye.'));
+    if (getSessionMetadata(id).finalized) return xml(res, await twimlSayAndHangup('This call has ended. Goodbye.'));
+    let greeting = getHistory(id)[0]?.content;
+    if (!greeting) { greeting = await generateOpeningGreeting(getSessionContext(id)); appendMessage(id,'assistant',greeting); }
+    updateSessionMetadata(id, { phoneStatus: 'in-progress', answeredAt: getSessionMetadata(id).answeredAt || new Date().toISOString() });
+    const meta = getSessionMetadata(id);
+    if (meta.contactId) await updateContact(meta.contactId, { status: 'in-progress' });
+    xml(res, await twimlSayAndListen(greeting,id));
+  } catch (err) { next(err); }
+});
+const gathering = new Set();
+router.post('/gather', verifyTwilio, async (req,res) => {
+  const id = req.query.sid;
+  try {
+    if (!getSession(id) || getSessionMetadata(id).finalized) return xml(res, await twimlSayAndHangup('This call has ended. Goodbye.'));
+    if (gathering.has(id)) return res.status(409).end();
+    gathering.add(id);
+    const meta = getSessionMetadata(id), speech = String(req.body.SpeechResult || '').trim();
+    if (!speech) {
+      const emptyTurns = (meta.emptyTurns || 0) + 1;
+      updateSessionMetadata(id, { emptyTurns });
+      const reply = emptyTurns >= 3 ? "I can't hear you, so I'll try another time. Goodbye." : "Sorry, I didn't catch that. Could you repeat it?";
+      appendMessage(id,'assistant',reply);
+      return xml(res, emptyTurns >= 3 ? await twimlSayAndHangup(reply) : await twimlSayAndListen(reply,id));
+    }
+    const started = Date.now();
+    updateSessionMetadata(id, { emptyTurns: 0, agentThinking: true });
+    const result = await processCustomerMessage(id,speech,[...getHistory(id)],{...getSessionContext(id), callbackRequested:meta.callbackRequested, previousIntent:meta.intent},'phone');
+    if (getSessionMetadata(id).finalized || getSessionMetadata(id).finalizing) return xml(res, await twimlSayAndHangup('Goodbye.'));
+    appendMessage(id,'user',speech); appendMessage(id,'assistant',result.reply);
+    updateSessionMetadata(id, { ...result, callbackRequested: result.callbackRequested || meta.callbackRequested, agentThinking: false, lastLatencyMs: Date.now()-started });
+    await updateCallLog(meta.callLogId, { intent: result.intent, sentiment: result.sentiment, conversationStage: result.conversationStage, callbackRequested: result.callbackRequested || meta.callbackRequested });
+    if (result.intent === 'Do Not Call') await addDoNotCall(getSessionContext(id).customerPhone);
+    const end = result.shouldEndCall || result.intent === 'Do Not Call';
+    xml(res, end ? await twimlSayAndHangup(result.reply) : await twimlSayAndListen(result.reply,id));
+  } catch (err) {
+    logger.error(`Phone turn failed: ${err.message}`);
+    updateSessionMetadata(id, { agentThinking: false });
+    xml(res, await twimlSayAndListen('Sorry, could you repeat that?',id));
+  } finally { gathering.delete(id); updateSessionMetadata(id,{agentThinking:false}); }
+});
+router.post('/status', verifyTwilio, async (req,res,next) => {
+  try {
+    const id = req.query.sid, status = req.body.CallStatus, meta = getSessionMetadata(id);
+    if (!getSession(id) || meta.finalized) return res.sendStatus(204);
+    const rank = { initiating: 0, queued: 1, initiated: 1, ringing: 2, 'in-progress': 3 };
+    if (TERMINAL.has(status)) {
+      await finalizePhoneCall(id, { status, duration: req.body.CallDuration ? Number(req.body.CallDuration) : undefined });
+    } else if ((rank[status] ?? -1) >= (rank[meta.phoneStatus] ?? 0)) {
+      updateSessionMetadata(id, { phoneStatus: status });
+      if (meta.contactId) await updateContact(meta.contactId, { status });
+    }
+    res.sendStatus(204);
+  } catch (err) { next(err); }
+});
+router.get('/audio/:file', (req,res) => {
+  const buf = getAudio(req.params.file.replace(/\.mp3$/,''));
+  if (!buf) return res.sendStatus(404);
+  res.type('audio/mpeg').send(buf);
+});
+export default router;

@@ -1,0 +1,23 @@
+﻿# Dependencies
+node_modules/
+
+# Secrets & credentials
+.env
+.env.backup
+*.env
+!.env.example
+serviceAccountKey.json
+
+# Local SQLite database & backups
+backend/data/
+*.db
+*.db-shm
+*.db-wal
+.backups/
+.tmp/
+
+# Build & logs
+dist/
+dist-ssr/
+*.log
+.DS_Store
